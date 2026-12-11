@@ -502,9 +502,12 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         keep = (anchors >= 0) & (block_of[at] >= 0) & (slot >= 1) & (slot < b)
         rows = torch.nonzero(keep).flatten()
         dest = block_of[at[rows]] * b + slot[rows]
+        n_rows = rows.numel()
+        rows, dest = _first_row_per_dest(rows, dest)
         self._carried_dest = dest
         k = self.config.carry_top_k
         stats = _CarryStats(k or 8, input_ids[0], total_seq_len)
+        stats.dup_frac = torch.tensor(1 - rows.numel() / max(n_rows, 1))
         for start in range(0, rows.numel(), 1024):  # bound the logits' memory
             r = rows[start : start + 1024]
             logits = self.verifier_lm_head(self.verifier_norm(final[r])).float()
@@ -842,6 +845,7 @@ class _CarryStats:
         self.last = total_seq_len - 1
         self.sums: dict[str, torch.Tensor] = {}
         self.counts: dict[str, int] = {}
+        self.dup_frac = torch.tensor(0.0)  # carry rows dropped as duplicate slots
 
     def add(self, top: torch.Tensor, target_at: torch.Tensor, slot: torch.Tensor):
         for name, shift in (("prev", -1), ("", 0), ("next", 1)):
@@ -859,4 +863,18 @@ class _CarryStats:
         self.counts[name] = self.counts.get(name, 0) + x.numel()
 
     def metrics(self) -> dict:
-        return {f"carry/{n}": self.sums[n] / max(self.counts[n], 1) for n in self.sums}
+        out = {f"carry/{n}": self.sums[n] / max(self.counts[n], 1) for n in self.sums}
+        return {**out, "carry/dup_frac": self.dup_frac}
+
+
+def _first_row_per_dest(
+    rows: torch.Tensor, dest: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Keep the first carry row (lowest index) per destination slot. Two sampled
+    rounds that reject at the same position target the same slots, and CUDA
+    ``index_put_`` with duplicate indices leaves the winner undefined."""
+    uniq, inverse = torch.unique(dest, return_inverse=True)
+    order = torch.arange(dest.numel(), device=dest.device)
+    first = torch.full_like(uniq, dest.numel())
+    first = first.scatter_reduce(0, inverse, order, "amin")
+    return rows[first], dest[first]
