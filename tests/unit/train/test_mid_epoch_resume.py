@@ -267,6 +267,29 @@ def test_symlink_created_and_updated(
         assert state["local_step"] == step_interval * 2
 
 
+def test_keep_mid_epoch_checkpoints(
+    trained_steps: list[tuple[int, int, int]],
+) -> None:
+    """The end-of-epoch save keeps a copy of the mid-epoch model."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        num_steps = len(_make_loader())
+        step_interval = max(1, round(num_steps * 0.3))
+        t = _make_trainer(tmpdir, trained_steps=trained_steps)
+        t.config = t.config._replace(keep_mid_epoch_checkpoints=True)
+        # The stubbed save writes no files: stand in for the model and optimizer.
+        (Path(tmpdir) / "0").mkdir()
+        (Path(tmpdir) / "0" / "model.safetensors").touch()
+        (Path(tmpdir) / "0" / "optimizer_state_dict.pt").touch()
+        t.maybe_save_checkpoint(0, local_step=step_interval)
+        t.maybe_save_checkpoint(0, local_step=0)
+
+        mid = Path(tmpdir) / f"epoch0_step{step_interval}"
+        assert not mid.is_symlink()
+        assert (mid / "model.safetensors").exists()
+        assert not (mid / "optimizer_state_dict.pt").exists()
+        assert (Path(tmpdir) / "epoch0_end").is_symlink()
+
+
 def test_end_of_epoch_symlink(
     trained_steps: list[tuple[int, int, int]],
 ) -> None:

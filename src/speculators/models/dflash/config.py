@@ -46,6 +46,19 @@ class DFlashSpeculatorConfig(SpeculatorModelConfig):
         ),
     )
 
+    carry_top_k: int = Field(
+        default=0,
+        description="SoloSpec-style carry: a block anchored after a rejection starts "
+        "each slot the rejected round's verify rows predict from the probability-"
+        "weighted embedding of the verifier's top k tokens there, instead of the "
+        "mask token. 0: no carry.",
+    )
+    carry_gate: bool = Field(
+        default=False,
+        description="The carry enters through a learned per-dimension gate, "
+        "zero-initialized: mask + gate * (carry - mask).",
+    )
+
     target_hidden_size: int | None = Field(
         default=None,
         description="Hidden size of the target model (if different from draft model)",

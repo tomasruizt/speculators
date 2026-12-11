@@ -1,4 +1,5 @@
 import logging
+import os
 from typing import ClassVar
 
 import torch
@@ -45,6 +46,13 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
     config_class: ClassVar[type[DFlashSpeculatorConfig]] = DFlashSpeculatorConfig  # type: ignore[misc]
     supports_gradient_checkpointing = True  # noqa: D003  # Qwen3DFlashDecoderLayer inherits GradientCheckpointingLayer
     _no_split_modules = ["Qwen3DFlashDecoderLayer"]
+    # Anchors drafted first (simulated rounds), and the carry of a forward:
+    # (final hidden states [M, H], RoPE positions [M], packed anchors [M]).
+    _forced_anchors: torch.Tensor | None = None
+    _kept_anchors: int = 0
+    _carry: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+    _carried_dest: torch.Tensor | None = None
+    _carry_metrics: ClassVar[dict] = {}
     _keys_to_ignore_on_load_missing: ClassVar[list[str]] = [  # type: ignore[misc]
         "embed_tokens.weight",
         "verifier_norm.weight",
@@ -385,10 +393,14 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
     @torch.compiler.disable
     def _build_attention_mask(self, loss_mask, max_anchors, document_ids, device):
         total_seq_len = loss_mask.shape[1]
-
-        anchor_positions, anchor_valid = select_anchors(
-            loss_mask, max_anchors, self.block_size
-        )
+        if self._forced_anchors is None:
+            anchor_positions, anchor_valid = select_anchors(
+                loss_mask, max_anchors, self.block_size
+            )
+        else:
+            anchor_positions, anchor_valid = self._select_forced_anchors(
+                loss_mask, max_anchors
+            )
 
         full_attn_mask = None
         if self.uses_full_attn:
@@ -411,6 +423,126 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             )
 
         return full_attn_mask, sliding_window_attn_mask, anchor_positions, anchor_valid
+
+    @torch.compiler.disable
+    def _set_carry(self, memory_hidden_states, memory_positions, memory_anchors):
+        """Simulated rounds' rejected branches (``SimulatedMemory``): their blocks'
+        anchors are drafted first, and with ``carry_top_k`` their slots carry the
+        verifier's top k. The rows' last ``hidden_size`` features are the final
+        hidden state (the server's ``--include-last-layer``)."""
+        if memory_hidden_states is None or not memory_hidden_states.shape[1]:
+            self._carry = self._forced_anchors = None
+            return
+        hidden_size = self.verifier_norm.weight.shape[0]
+        anchors = memory_anchors.view(-1)
+        final = memory_hidden_states[0, :, -hidden_size:]
+        self._carry = (final, memory_positions.view(-1), anchors)
+        self._forced_anchors = anchors[anchors >= 0]
+
+    def _select_forced_anchors(self, loss_mask, max_anchors):
+        """The forced anchors first (the trainable ones, up to ``max_anchors``),
+        then random anchors as ``select_anchors`` picks them."""
+        total_seq_len = loss_mask.shape[1]
+        anchors = torch.unique(self._forced_anchors.to(loss_mask.device))
+        trainable = loss_mask[0].bool().clone()
+        trainable[-self.block_size :] = False  # as select_anchors
+        anchors = anchors[(anchors >= 0) & (anchors < total_seq_len)]
+        anchors = anchors[trainable[anchors]][:max_anchors]
+        self._kept_anchors = anchors.numel()
+        rest_mask = loss_mask.clone()
+        rest_mask[0, anchors] = 0
+        rest, rest_valid = select_anchors(
+            rest_mask, max_anchors - anchors.numel(), self.block_size
+        )
+        valid = torch.ones_like(anchors, dtype=torch.bool)
+        return torch.cat([anchors, rest]), torch.cat([valid, rest_valid])
+
+    def add_carry_gate(self) -> None:
+        """A learned per-dimension gate on the carry, zero-initialized: a carried
+        slot's input is ``mask + gate * (carry - mask)``, so training starts from
+        the model without carry. Add it before the optimizer is built."""
+        self.config.carry_gate = True
+        weight = self.embed_tokens.weight
+        self.carry_gate = nn.Parameter(
+            torch.zeros(weight.shape[1], device=weight.device, dtype=torch.float32)
+        )
+
+    def _apply_carry(self, noise_embedding, anchor_positions, position_ids, input_ids):
+        """The blocks' input with the carry (``_blend_carry``), gated if the
+        model has a carry gate."""
+        carried = noise_embedding.clone()
+        self._blend_carry(carried, anchor_positions, position_ids, input_ids)
+        gate = getattr(self, "carry_gate", None)
+        if gate is None:
+            return carried
+        gate = (_CARRY_GATE_SCALE * gate).to(noise_embedding.dtype)
+        return noise_embedding + gate * (carried - noise_embedding)
+
+    @torch.compiler.disable
+    @torch.no_grad()
+    def _blend_carry(self, noise_embedding, anchor_positions, position_ids, input_ids):
+        """Replace the carried slots of each block with the probability-weighted
+        embedding of the verifier's top k there. Carry row ``m`` holds the final
+        hidden state at a rejected draft (RoPE position ``positions[m]``) of the
+        round whose block is anchored at ``anchors[m]``: it predicts slot
+        ``positions[m] - position(anchor) + 1`` of that block, whose target is
+        the token at ``anchor + slot``. With ``carry_top_k`` 0 (control) nothing
+        is replaced, but the carried slots and diagnostics are still recorded."""
+        final, positions, anchors = self._carry
+        total_seq_len = position_ids.shape[1]
+        b = self.block_size
+        block_of = torch.full(
+            (total_seq_len,), -1, dtype=torch.long, device=anchors.device
+        )
+        block_of[anchor_positions] = torch.arange(
+            anchor_positions.numel(), device=anchors.device
+        )
+        at = anchors.clamp(0, total_seq_len - 1)
+        slot = positions - position_ids[0, at] + 1
+        keep = (anchors >= 0) & (block_of[at] >= 0) & (slot >= 1) & (slot < b)
+        rows = torch.nonzero(keep).flatten()
+        dest = block_of[at[rows]] * b + slot[rows]
+        self._carried_dest = dest
+        k = self.config.carry_top_k
+        stats = _CarryStats(k or 8, input_ids[0], total_seq_len)
+        for start in range(0, rows.numel(), 1024):  # bound the logits' memory
+            r = rows[start : start + 1024]
+            logits = self.verifier_lm_head(self.verifier_norm(final[r])).float()
+            ids = torch.arange(logits.shape[-1], device=logits.device)
+            if getattr(self, "d2t", None) is not None:
+                ids = ids + self.d2t
+            logits[:, ids == self.mask_token_id] = -torch.inf
+            values, top = logits.topk(stats.k, dim=-1)
+            stats.add(ids[top], at[r] + slot[r], slot[r])
+            if k == 0:
+                continue
+            if _CARRY_ORACLE:  # the true token, one-hot: loss there must collapse
+                soft = self.embed_tokens(input_ids[0, at[r] + slot[r]])
+            else:
+                probs = values.softmax(-1)
+                soft = (self.embed_tokens(ids[top]) * probs.unsqueeze(-1)).sum(-2)
+            noise_embedding[0, dest[start : start + 1024]] = soft.to(
+                noise_embedding.dtype
+            )
+        self._carry_metrics = stats.metrics()
+
+    @torch.compiler.disable
+    @torch.no_grad()
+    def _carry_acc_metrics(self, logits, targets, layout) -> dict:
+        """Draft accuracy (argmax vs the target's argmax) on the carried slots
+        and on the other trained slots, to compare the arms on the same slots."""
+        if self._carry is None or logits.shape[-1] != targets.shape[-1]:
+            return {}
+        trained = layout.loss_mask[0] > 0
+        carried = torch.zeros_like(trained)
+        carried[self._carried_dest] = True
+        hit = (logits[0].argmax(-1) == targets[0].argmax(-1)).float()
+        return {
+            **self._carry_metrics,
+            "carry/acc_carried": _mean(hit[carried & trained]),
+            "carry/acc_rest": _mean(hit[~carried & trained]),
+            "carry/n_carried": (carried & trained).sum().float(),
+        }
 
     def _build_targets(
         self,
@@ -473,6 +605,10 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         mask_token_ids[:, :: self.block_size] = input_ids[:, anchor_positions]
         noise_embedding = self.embed_tokens(mask_token_ids)
         # shape: [1, num_anchors*block_size, hidden_size]
+        if self._carry is not None:
+            noise_embedding = self._apply_carry(
+                noise_embedding, anchor_positions, position_ids, input_ids
+            )
 
         mask_position_ids = get_base_indices_for_anchored_blocks(
             position_ids[0, anchor_positions], self.block_size
@@ -534,8 +670,12 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         fused_linear: bool = False,
         correction_kwargs=None,
         loss_kwargs=None,
+        memory_hidden_states: torch.Tensor | None = None,  # [1, M, (L + 1) * H]
+        memory_positions: torch.Tensor | None = None,  # [1, M]
+        memory_anchors: torch.Tensor | None = None,  # [M]
         **backbone_kwargs,
     ):
+        self._set_carry(memory_hidden_states, memory_positions, memory_anchors)
         inputs, layout = self.prepare_backbone_inputs(
             hidden_states, input_ids, loss_mask, document_ids, position_ids, max_anchors
         )
@@ -567,7 +707,78 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             dpace_alpha=dpace_alpha,
             **(loss_kwargs or {}),
         )
+        metrics.update(self._carry_acc_metrics(logits, targets, layout))
         return None, loss, metrics
+
+    @torch.no_grad()
+    def greedy_drafts(
+        self,
+        hidden_states: torch.Tensor,  # [1, total_seq_len, num_hidden*hidden_size]
+        input_ids: torch.Tensor,  # [1, total_seq_len]
+        loss_mask: torch.Tensor,  # [1, total_seq_len]
+        document_ids: torch.Tensor,  # [1, total_seq_len]
+        anchors: torch.Tensor,  # [A] positions (sorted, unique)
+        position_ids: torch.Tensor | None = None,
+        chunk: int = 2048,
+        select=None,  # noqa: ARG002 - one pass drafts every slot
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """What serving drafts at each anchor, without carry: the argmax of each
+        slot, ``[A, block_size - 1]`` (target vocabulary) for positions
+        ``anchor + 1 ..``. Returns ``(anchors drafted, drafts)``; anchors without
+        a full block of context are left out (as ``DNeoDraftModel.greedy_drafts``)."""
+        if self.config.sample_from_anchor:
+            raise NotImplementedError("greedy drafts assume slot 0 is the anchor")
+        b = self.block_size
+        carry, self._carry = self._carry, None
+        drafted, drafts = [], []
+        device = input_ids.device.type
+        with torch.autocast(
+            device,
+            dtype=torch.get_autocast_dtype(device),
+            enabled=torch.is_autocast_enabled(device),
+            cache_enabled=False,
+        ):
+            try:
+                for start in range(0, anchors.numel(), chunk):
+                    self._forced_anchors = anchors[start : start + chunk]
+                    at, tokens = self._draft_chunk(
+                        hidden_states,
+                        input_ids,
+                        loss_mask,
+                        document_ids,
+                        position_ids,
+                        chunk,
+                    )
+                    drafted.append(at)
+                    drafts.append(tokens)
+            finally:
+                self._forced_anchors, self._carry = None, carry
+        if not drafted:
+            return anchors.new_empty(0), anchors.new_empty(0, b - 1)
+        return torch.cat(drafted), torch.cat(drafts)
+
+    def _draft_chunk(
+        self, hidden_states, input_ids, loss_mask, document_ids, position_ids, chunk
+    ):
+        """One forward over up to ``chunk`` forced anchors: the kept anchors and
+        the argmax of their blocks' slots 1.. (filler anchors dropped)."""
+        b = self.block_size
+        inputs, layout = self.prepare_backbone_inputs(
+            hidden_states,
+            input_ids,
+            loss_mask,
+            document_ids,
+            position_ids,
+            max_anchors=chunk,
+        )
+        hidden = self.backbone(*inputs)
+        at = layout.block_positions.view(-1, b)[:, 0][: self._kept_anchors]
+        slots = hidden.view(-1, b, hidden.shape[-1])[: self._kept_anchors, 1:]
+        tokens = torch.cat([self.lm_head(part).argmax(-1) for part in slots.split(256)])
+        d2t = getattr(self, "d2t", None)
+        if d2t is not None:  # draft vocabulary -> target ids
+            tokens = tokens + d2t[tokens]
+        return at, tokens
 
     def apply_training_correction(self, *_args, **_kwargs):
         """Prepare algorithm-specific outputs for the training loss."""
@@ -607,3 +818,45 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         return compute_metrics(
             logits, targets, layout.loss_mask, self.block_size, **metric_kwargs
         )
+
+
+# Diagnostics for the carry prototype (not for upstream).
+_CARRY_ORACLE = os.environ.get("SPECULATORS_CARRY_ORACLE") == "1"
+# The carry gate's parameter scale: Adam moves a parameter by about lr per step,
+# so the gate moves by about this times lr (vLLM's DFlash carry uses the same).
+_CARRY_GATE_SCALE = 100.0
+
+
+def _mean(x: torch.Tensor) -> torch.Tensor:
+    return x.mean() if x.numel() else x.new_zeros(())
+
+
+class _CarryStats:
+    """How often the carry's top 1 / top k hold the slot's true token, and the
+    same for the token one position before and after (a shifted carry beats
+    shift 0 there). Slot 1 separately: Gate 0 measured 0.32 top-8 in vLLM."""
+
+    def __init__(self, k: int, input_ids: torch.Tensor, total_seq_len: int):
+        self.k = k
+        self.input_ids = input_ids
+        self.last = total_seq_len - 1
+        self.sums: dict[str, torch.Tensor] = {}
+        self.counts: dict[str, int] = {}
+
+    def add(self, top: torch.Tensor, target_at: torch.Tensor, slot: torch.Tensor):
+        for name, shift in (("prev", -1), ("", 0), ("next", 1)):
+            target = self.input_ids[(target_at + shift).clamp(0, self.last)]
+            in_top = (top == target[:, None]).any(-1).float()
+            self._add(f"topk_hit{'_' + name if name else ''}", in_top)
+        target = self.input_ids[target_at]
+        self._add("top1_hit", (top[:, 0] == target).float())
+        self._add(
+            "topk_hit_slot1", ((top == target[:, None]).any(-1).float())[slot == 1]
+        )
+
+    def _add(self, name: str, x: torch.Tensor):
+        self.sums[name] = self.sums.get(name, 0) + x.sum()
+        self.counts[name] = self.counts.get(name, 0) + x.numel()
+
+    def metrics(self) -> dict:
+        return {f"carry/{n}": self.sums[n] / max(self.counts[n], 1) for n in self.sums}

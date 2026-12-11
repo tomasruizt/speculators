@@ -200,7 +200,7 @@ def test_branch_features_equal_independent_forwards(target, tmp_path, honor_dump
     # one request per branch: the committed prefix then the branch, saved from fork
     assert cast("_Server", features.transport).requests[0] == (
         _SEQ[:4] + [11, 12],
-        {"dump_from": 4},
+        {"dump_from": 4, "batch_dump": True, "headers": {}},
     )
     # dumps were consumed
     assert not list(tmp_path.glob("*.safetensors"))
@@ -397,7 +397,7 @@ def test_lookahead_returns_each_batch_one_call_late_with_its_memory(anchors):
 
 
 def test_process_transport_against_an_http_stand_in(tmp_path):
-    """The real transport (spawned process, asyncio, httpx) against a local HTTP
+    """The real transport (spawned process, asyncio, aiohttp) against a local HTTP
     server that saves rows from ``dump_from`` as the connector does, and drops the
     first connection without answering (the client retries)."""
     import json  # noqa: PLC0415

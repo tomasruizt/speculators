@@ -790,6 +790,7 @@ def main(cfg: TrainConfig):  # noqa: C901
         scheduler_num_cosine_cycles=args.scheduler_num_cosine_cycles,
         checkpoint_freq=args.checkpoint_freq,
         save_best=args.save_best,
+        keep_mid_epoch_checkpoints=args.keep_mid_epoch_checkpoints,
         hidden_states_dtype=hidden_states_dtype,
         log_freq=args.log_freq,
         fsdp_shard=args.fsdp_shard,
@@ -798,6 +799,8 @@ def main(cfg: TrainConfig):  # noqa: C901
         gradient_accumulation_steps=args.gradient_accumulation_steps,
         max_steps=args.max_steps,
     )
+    if getattr(args, "carry_gate", False):  # a parameter: before the optimizer
+        draft_model.add_carry_gate()
     trainer = Trainer(draft_model, trainer_config, train_loader, val_loader)
     if getattr(args, "simulated_memory", False):
         trainer.pre_forward = _simulated_memory(args, draft_model)
@@ -822,8 +825,9 @@ def _simulated_memory(args, draft_model):
     )
     from speculators.train.simulated_memory import SimulatedMemory  # noqa: PLC0415
 
-    if getattr(args, "speculator_type", None) != "dneo":
-        raise ValueError("--simulated-memory is DNeo's")
+    carry = getattr(args, "speculator_type", None) == "dflash"
+    if not carry and getattr(args, "speculator_type", None) != "dneo":
+        raise ValueError("--simulated-memory is DNeo's or DFlash's (carry)")
     if getattr(args, "on_missing", None) != "generate":
         raise ValueError(
             "--simulated-memory extracts branch features from the vLLM server: "
@@ -835,11 +839,14 @@ def _simulated_memory(args, draft_model):
         raise ValueError(
             "--simulated-memory drafts with slot 0 as the anchor: no sample_from_anchor"
         )
-    draft_model.config.rejection_memory = True  # checkpoints declare it
+    if carry:  # the carry reads the final hidden state, after the drafter's layers
+        draft_model.config.carry_top_k = args.carry_top_k
+    else:
+        draft_model.config.rejection_memory = True  # checkpoints declare it
     features = ExtractedBranchFeatures(
         args.vllm_endpoint,
         args.verifier_name_or_path,
-        len(draft_model.target_layer_ids),
+        len(draft_model.target_layer_ids) + int(carry),
         concurrency=args.memory_concurrency,
         masked=args.memory_masked,
         timeout=args.request_timeout,

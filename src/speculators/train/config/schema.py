@@ -278,6 +278,18 @@ class DataArgs(_Group):
         gt=0,
         description="DNeo --simulated-memory: memory rows per packed batch (padded).",
     )
+    carry_top_k: int = Field(
+        default=0,
+        ge=0,
+        description="DFlash --simulated-memory: SoloSpec-style carry from the "
+        "rejected branches' verifier top k (0: the same simulated rounds and "
+        "anchors, without carry, as a control).",
+    )
+    carry_gate: bool = Field(
+        default=False,
+        description="DFlash carry through a learned zero-initialized gate: training "
+        "starts from the model without carry.",
+    )
     max_anchors: int = Field(
         default=512,
         description="Maximum anchor positions for DFlash-family and P-EAGLE training "
@@ -463,6 +475,12 @@ class TrainerArgs(_Group):
     save_best: bool = Field(
         default=False,
         description="Also point a checkpoint at the lowest validation loss.",
+    )
+    keep_mid_epoch_checkpoints: bool = Field(
+        default=False,
+        description="Keep a copy of each sub-epoch checkpoint's model (without "
+        "optimizer state) in epoch{N}_step{S}/, since the next save of the epoch "
+        "overwrites {N}/.",
     )
     no_resume_from_checkpoint: bool = Field(
         default=False, description="Do not resume training from an existing checkpoint."

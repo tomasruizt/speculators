@@ -36,3 +36,21 @@ def test_saves_from_the_block_holding_dump_from(dump_from, first_block, first_to
     pending = connector._pending_saves["r"]
     assert pending.block_ids == [7, 8, 9][first_block:]
     assert pending.token_ids.tolist() == list(range(first_token, 10))
+
+
+def test_batch_dump_rows_are_consecutive_within_a_step():
+    connector = _connector()
+    connector._request_filenames = {
+        "a": "/tmp/a.safetensors",
+        "b": "/tmp/b.safetensors",
+    }
+    out = []
+    for req_id, dump_from in (("a", 4), ("b", 9)):
+        params = {"dump_from": dump_from, "batch_dump": True}
+        request = SimpleNamespace(
+            request_id=req_id,
+            kv_transfer_params=params,
+            prompt_token_ids=list(range(10)),
+        )
+        out.append(connector.request_finished(request, [7, 8, 9])[1])
+    assert [o["hidden_states_rows"] for o in out] == [[0, 6], [6, 8]]

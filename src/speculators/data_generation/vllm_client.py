@@ -1,9 +1,11 @@
+import array
 import asyncio
 import fcntl
 import functools
 import logging
 import os
 import time
+import zlib
 from typing import TYPE_CHECKING, Any, NotRequired, TypedDict
 
 import openai
@@ -241,6 +243,19 @@ def wait_for_lock(lock_path, timeout=10.0, poll_interval=0.1):
 _OPEN_FINAL_TURN_MODEL_MARKERS = ("mistral",)
 
 
+def dp_rank_headers(token_ids: list[int]) -> dict[str, str]:
+    """Route a document's requests to one data-parallel engine of the server
+    (``SPECULATORS_VLLM_DP`` engines), so that requests extending it (rejected
+    branches) hit the engine whose prefix cache holds it."""
+    num_engines = int(os.environ.get("SPECULATORS_VLLM_DP", "1"))
+    if num_engines <= 1:
+        return {}
+    # The first tokens: a branch request shares them with its document even when
+    # packing truncated the document.
+    key = zlib.crc32(array.array("q", token_ids[:256]).tobytes())
+    return {"X-data-parallel-rank": str(key % num_engines)}
+
+
 def _continue_final_message_for(model: str) -> bool:
     """Whether to leave the final assistant turn open when re-rendering the MM
     chat prompt. Default False (closed, reproducing ``input_ids``); True for
@@ -278,6 +293,7 @@ async def generate_hidden_states_async(
             prompt=token_ids,
             max_tokens=1,
             extra_body={"return_token_ids": True},
+            extra_headers=dp_rank_headers(token_ids),
             timeout=timeout,
         )
     else:
@@ -285,6 +301,7 @@ async def generate_hidden_states_async(
             model=model,
             messages=messages,
             max_tokens=1,
+            extra_headers=dp_rank_headers(token_ids),
             extra_body={
                 "add_generation_prompt": False,
                 # Re-render to match the stored ``input_ids`` (model-dependent).
@@ -326,6 +343,7 @@ def generate_hidden_states(
             prompt=token_ids,
             max_tokens=1,
             extra_body={"return_token_ids": True},
+            extra_headers=dp_rank_headers(token_ids),
             timeout=timeout,
         )
     else:
@@ -333,6 +351,7 @@ def generate_hidden_states(
             model=model,
             messages=messages,
             max_tokens=1,
+            extra_headers=dp_rank_headers(token_ids),
             extra_body={
                 "add_generation_prompt": False,
                 # Re-render to match the stored ``input_ids`` (model-dependent).

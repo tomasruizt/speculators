@@ -101,9 +101,9 @@ class SimulatedMemory:
             extracted in the background while the previous batch trains. The
             drafts are then one optimizer step old. The first batch trains once
             without memory as well; the last one is left out.
-        chunk: anchors drafted per forward (``"walk"``; ``"sampled"`` drafts
-            ``max_branches`` at a time). Larger chunks draft faster and take
-            more memory (~``chunk * block_size`` hidden rows per forward).
+        chunk: anchors drafted per forward (all documents together). Larger
+            chunks draft faster and take more memory (~``chunk * block_size``
+            hidden rows per forward).
     """
 
     def __init__(
@@ -125,10 +125,12 @@ class SimulatedMemory:
             anchors,
             lookahead,
         )
-        self.chunk = max_branches if anchors == "sampled" else chunk
+        self.chunk = chunk
         self._rng = random.Random(seed)
         self._pool = ThreadPoolExecutor(2)  # collection + packing, one per batch
-        self._pool_features = ThreadPoolExecutor(8)  # one features call per document
+        # one features call per document: a batch has up to ~40, and two batches
+        # (lookahead) collect at once
+        self._pool_features = ThreadPoolExecutor(96)
         self._pending: dict | None = None
         self.stats: dict[str, float] = {}
 

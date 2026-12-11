@@ -38,6 +38,8 @@ from pathlib import Path
 import torch
 from safetensors import safe_open
 
+from speculators.data_generation.vllm_client import dp_rank_headers
+
 __all__ = ["Branch", "ExtractedBranchFeatures", "branches_from_trace"]
 
 logger = logging.getLogger(__name__)
@@ -140,7 +142,12 @@ class ExtractedBranchFeatures:
         """The branch's extraction request: ``committed[:fork] + rejected``, saving
         rows from ``fork`` on (the prefix comes from the prefix cache)."""
         prompt = list(sequence[: branch.fork]) + list(branch.token_ids)
-        return prompt, {"dump_from": branch.fork}
+        headers = dp_rank_headers(sequence)
+        return prompt, {
+            "dump_from": branch.fork,
+            "batch_dump": True,
+            "headers": headers,
+        }
 
     @staticmethod
     def _masked_request(
@@ -210,10 +217,11 @@ class ExtractedBranchFeatures:
 
     def _read(self, group: list[Branch], prompt: list[int], dump: Path) -> torch.Tensor:
         """The dump's rows (the group's branch tokens, in order), checked."""
+        dump, rows = _split_dump(str(dump))
         try:
-            with safe_open(str(dump), "pt") as f:
-                hidden = f.get_tensor("hidden_states")  # [n, layers (+ final), H]
-                token_ids = f.get_tensor("token_ids").tolist()
+            with safe_open(str(dump), "pt") as f:  # only the request's rows
+                hidden = f.get_slice("hidden_states")[rows]  # [n, layers (+ final), H]
+                token_ids = f.get_slice("token_ids")[rows].tolist()
         finally:
             with contextlib.suppress(OSError):
                 dump.unlink()
@@ -287,14 +295,16 @@ class _ProcessTransport:
                 future.set_result(result)
 
 
-async def _post(client, url: str, body: dict, attempts: int = 3):
+async def _post(client, url: str, body: dict, headers: dict, attempts: int = 3) -> dict:
     """POST, retrying connection errors (a request only adds a dump file)."""
-    import httpx  # noqa: PLC0415
+    import aiohttp  # noqa: PLC0415
 
     for attempt in range(attempts):
         try:
-            return await client.post(url, json=body)
-        except httpx.TransportError:
+            async with client.post(url, json=body, headers=headers) as response:
+                response.raise_for_status()
+                return await response.json()
+        except aiohttp.ClientConnectionError:
             if attempt == attempts - 1:
                 raise
             await asyncio.sleep(0.05 * (attempt + 1))
@@ -325,11 +335,21 @@ def _transport_main(endpoint, model, concurrency, timeout, jobs, results) -> Non
 def _remove(paths: list[str]) -> None:
     for path in paths:
         with contextlib.suppress(OSError):
-            Path(path).unlink()
+            _split_dump(path)[0].unlink()
+
+
+def _split_dump(ref: str) -> tuple[Path, slice]:
+    """A dump reference's file and rows: ``path#start:end`` for a request batched
+    with others in one file (``batch_dump``), else the whole file."""
+    path, _, rows = ref.partition("#")
+    start, _, end = rows.partition(":")
+    return Path(path), slice(int(start), int(end)) if rows else slice(None)
 
 
 async def _transport_loop(endpoint, model, concurrency, request_timeout, jobs, results):
-    import httpx  # noqa: PLC0415
+    # aiohttp, not httpx: httpx's connection pool scans every connection per
+    # request, which at 256 connections caps the transport at ~160 requests/s.
+    import aiohttp  # noqa: PLC0415
 
     from speculators.data_generation.vllm_client import (  # noqa: PLC0415
         wait_for_lock_async,
@@ -338,18 +358,16 @@ async def _transport_loop(endpoint, model, concurrency, request_timeout, jobs, r
     # Idle connections expire before the server's keep-alive timeout (uvicorn: 5
     # s), so the pool does not reuse one the server is closing; one that drops
     # anyway is retried (_post).
-    limits = httpx.Limits(
-        max_connections=concurrency,
-        max_keepalive_connections=concurrency,
-        keepalive_expiry=2.0,
-    )
+    connector = aiohttp.TCPConnector(limit=concurrency, keepalive_timeout=2.0)
+    timeout = aiohttp.ClientTimeout(total=request_timeout)
     slots = asyncio.Semaphore(concurrency)
     loop = asyncio.get_running_loop()
-    async with httpx.AsyncClient(timeout=request_timeout, limits=limits) as client:
+    async with aiohttp.ClientSession(connector=connector, timeout=timeout) as client:
 
         async def one(prompt, params):
             async with slots:
                 t0 = time.perf_counter()
+                headers = params.pop("headers", {})
                 body = {
                     "model": model,
                     "prompt": prompt,
@@ -357,9 +375,10 @@ async def _transport_loop(endpoint, model, concurrency, request_timeout, jobs, r
                     "kv_transfer_params": params,
                 }
                 url = endpoint.rstrip("/") + "/completions"
-                response = await _post(client, url, body)
-                response.raise_for_status()
-                path = Path(response.json()["kv_transfer_params"]["hidden_states_path"])
+                response = await _post(client, url, body, headers)
+                params = response["kv_transfer_params"]
+                path = Path(params["hidden_states_path"])
+                rows = params.get("hidden_states_rows")  # batch_dump: a shared file
                 t1 = time.perf_counter()
                 lock = path.with_name(path.name + ".lock")
                 # the connector writes the dump after responding: poll the
@@ -371,7 +390,8 @@ async def _transport_loop(endpoint, model, concurrency, request_timeout, jobs, r
                         await wait_for_lock_async(
                             str(lock), timeout=request_timeout, poll_interval=0.001
                         )
-                return str(path), t1 - t0, time.perf_counter() - t1
+                ref = f"{path}#{rows[0]}:{rows[1]}" if rows else str(path)
+                return ref, t1 - t0, time.perf_counter() - t1
 
         async def run(job, requests):
             out = await asyncio.gather(

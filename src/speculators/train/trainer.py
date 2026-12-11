@@ -1,6 +1,7 @@
 import contextlib
 import json
 import logging
+import shutil
 import time
 import warnings
 from collections.abc import Callable
@@ -226,6 +227,7 @@ class TrainerConfig(NamedTuple):
     scheduler_num_cosine_cycles: float = 0.5
     checkpoint_freq: float = 1
     save_best: bool = False
+    keep_mid_epoch_checkpoints: bool = False
     hidden_states_dtype: torch.dtype = torch.bfloat16
     log_freq: int = 1
     fsdp_shard: bool = False
@@ -945,7 +947,10 @@ class Trainer:
                 for old in ckpt_dir.glob(f"epoch{epoch}_*"):
                     if old.is_symlink():
                         old.unlink()
-                link_name.symlink_to(target)
+                if local_step > 0 and self.config.keep_mid_epoch_checkpoints:
+                    _copy_model(ckpt_dir / str(epoch), link_name)
+                else:
+                    link_name.symlink_to(target)
         root_logger.info(f"Checkpoint saved to {self.checkpointer.path / str(epoch)}")
 
     def maybe_update_best(self, epoch: int, val_metrics: dict | None):
@@ -1007,3 +1012,9 @@ class Trainer:
 
             if self.is_distributed:
                 dist.barrier()
+
+
+def _copy_model(src: Path, dst: Path) -> None:
+    """Copy a checkpoint without its optimizer and scheduler state."""
+    skip = shutil.ignore_patterns("optimizer_state_dict.pt", "scheduler_state_dict.pt")
+    shutil.copytree(src, dst, ignore=skip, dirs_exist_ok=True)
