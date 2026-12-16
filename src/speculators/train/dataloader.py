@@ -27,7 +27,11 @@ from speculators.train.hidden_states_source import (
     OfflineHiddenStatesSource,
     VllmHiddenStatesSource,
 )
-from speculators.train.slot_loader import SlotDataLoader, SlotPool
+from speculators.train.slot_loader import (
+    PositionedBatchSampler,
+    SlotDataLoader,
+    SlotPool,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -100,6 +104,10 @@ def _setup_dataloader(
     )
     use_workers = num_workers > 0
     slot_pool = dataset.slot_pool
+    if slot_pool is not None:
+        # Workers take slots in sampler order, so in-order yielding cannot
+        # deadlock and a mid-epoch resume replays the same batch sequence.
+        batch_sampler = PositionedBatchSampler(batch_sampler)
     num_threads = SLOT_PACK_THREADS if slot_pool else 1
     loader_kwargs: dict[str, Any] = {
         "batch_sampler": batch_sampler,
@@ -117,6 +125,7 @@ def _setup_dataloader(
         ),
     }
     if slot_pool:
+        loader_kwargs["in_order"] = True
         return SlotDataLoader(dataset, **loader_kwargs)
     return DataLoader(dataset, pin_memory=True, **loader_kwargs)
 

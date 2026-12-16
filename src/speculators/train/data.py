@@ -193,6 +193,7 @@ class SpeculatorsDataset(Dataset):
 
     def __getitems__(self, indices: list[int]) -> BatchType:
         """Fetch and collate a DataLoader batch into its final representation."""
+        position = getattr(indices, "position", None)
         records = self.records.__getitems__(indices)
         loaded_hs = self.hidden_states.get_batch(records)
         samples = [
@@ -211,9 +212,13 @@ class SpeculatorsDataset(Dataset):
                 valid_samples.append(item)
 
         if valid_samples:
-            batch = self._collate(valid_samples)
+            batch = self._collate(valid_samples, position=position)
             locally_empty = False
         else:
+            # No valid samples: no buffer is needed, but the batch still occupies a
+            # position, so advance the slot order or later batches would wait.
+            if self.slot_pool is not None:
+                self.slot_pool.acquire(position, needed=False)
             # Create empty batch which then gets padded to full batch size if no
             # valid samples are found. Match the configured dtype so the placeholder
             # doesn't crash downstream layers loaded at a different precision.
@@ -235,14 +240,16 @@ class SpeculatorsDataset(Dataset):
 
         return batch
 
-    def _collate(self, samples: list[BatchType]) -> BatchType:
+    def _collate(
+        self, samples: list[BatchType], *, position: int | None = None
+    ) -> BatchType:
         """Pad the samples into one batch. With a slot pool, its hidden states go
         into a free slot, which returns to the pool if building the batch fails."""
         if self.slot_pool is None:
             batch = _pad_samples(samples, self.max_len, self.hidden_states_dtype)
             _add_document_ids(batch, self.max_len)
             return batch
-        slot = self.slot_pool.acquire()
+        slot = self.slot_pool.acquire(position)
         buffers = self.slot_pool.buffers(slot)
         try:
             batch = _pad_samples(

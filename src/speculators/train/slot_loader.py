@@ -23,7 +23,7 @@ import weakref
 from typing import TYPE_CHECKING, Any
 
 import torch
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Sampler
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -33,6 +33,49 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 SLOT_KEY = "slot_index"
+
+
+class _PositionedIndices(list):
+    """A batch's sample indices, tagged with the batch's position in the epoch."""
+
+    position: int | None = None
+
+
+class PositionedBatchSampler(Sampler):
+    """Tag each batch with its position so workers can take slots in order.
+
+    ``MultipackDistributedBatchSamplerV2`` yields plain index arrays. The slot
+    loader needs the position to grant slots in sampler order; a list subclass is
+    still a valid batch for ``DataLoader`` and reaches ``Dataset.__getitems__``
+    unchanged. The fast-skip attributes are delegated so mid-epoch resume still
+    slices the underlying sampler.
+    """
+
+    def __init__(self, base: Sampler):
+        self.base = base
+
+    def __iter__(self):
+        for position, indices in enumerate(self.base):
+            batch = _PositionedIndices(indices)
+            batch.position = position
+            yield batch
+
+    def __len__(self) -> int:
+        return len(self.base)
+
+    def set_epoch(self, epoch: int) -> None:
+        self.base.set_epoch(epoch)
+
+    def _generate_batches(self, epoch: int):
+        return self.base._generate_batches(epoch)  # type: ignore[attr-defined]  # noqa: SLF001
+
+    @property
+    def _cached_generated_batches(self):
+        return self.base._cached_generated_batches  # type: ignore[attr-defined]  # noqa: SLF001
+
+    @_cached_generated_batches.setter
+    def _cached_generated_batches(self, value) -> None:
+        self.base._cached_generated_batches = value  # type: ignore[attr-defined]  # noqa: SLF001
 
 
 class SlotPool:
@@ -55,12 +98,39 @@ class SlotPool:
         tensors = [t for buffers in self.buffers_by_slot for t in buffers.values()]
         pinned = [t.data_ptr() for t in tensors if t.is_pinned()]
         weakref.finalize(self, _unpin, pinned).atexit = False
-        self.free: mp.Queue = mp.get_context("spawn").Queue()
+        ctx = mp.get_context("spawn")
+        self.free: mp.Queue = ctx.Queue()
         for slot in range(num_slots):
             self.free.put(slot)
+        # Batch i may only take a slot after batch i-1 has taken one. That keeps
+        # `in_order=True` from deadlocking when a later batch's worker reaches
+        # the pool first: the later batch waits instead of taking the last slot.
+        self._next_position = ctx.Value("q", 0)
+        self._position_condition = ctx.Condition()
 
-    def acquire(self) -> int:
-        return self.free.get()
+    def acquire(
+        self, position: int | None = None, *, needed: bool = True
+    ) -> int | None:
+        """Take a slot, allowing earlier positions to take one first.
+
+        ``needed=False`` advances the order for a batch without valid samples,
+        which needs no buffer but must not stall the batches after it.
+        """
+        if position is None:
+            return self.free.get() if needed else None
+        with self._position_condition:
+            while position != self._next_position.value:
+                self._position_condition.wait()
+            slot = self.free.get() if needed else None
+            self._next_position.value += 1
+            self._position_condition.notify_all()
+            return slot
+
+    def reset_order(self) -> None:
+        """Start a new acquisition order for the next epoch."""
+        with self._position_condition:
+            self._next_position.value = 0
+            self._position_condition.notify_all()
 
     def release(self, slot: int) -> None:
         self.free.put(slot)
@@ -72,19 +142,20 @@ class SlotPool:
 class SlotDataLoader(DataLoader):
     """DataLoader for a dataset that packs into a SlotPool, same batch layout.
 
-    Batches are yielded in completion order (``in_order=False``), so a worker
-    waiting for a free slot never blocks batches that other workers finished.
-    The batch order is therefore not deterministic, and a mid-epoch resume does not
-    skip exactly the batches trained before (runs started with ``--loader-slots 0``
-    do).
+    With a :class:`PositionedBatchSampler`, workers take slots in sampler order
+    and ``in_order=True`` yields the batches in that order too, so a mid-epoch
+    resume replays and skips the same batches. Without positions the batches are
+    yielded in completion order (the pre-existing behavior).
 
     A batch's hidden states live in its slot, which is reused once the consumer
     asks for the next batch: copy them to the device before that, and don't read
     the CPU tensors afterwards.
     """
 
-    def __init__(self, dataset: SpeculatorsDataset, **loader_kwargs):
-        super().__init__(dataset, pin_memory=False, in_order=False, **loader_kwargs)
+    def __init__(
+        self, dataset: SpeculatorsDataset, *, in_order: bool = False, **loader_kwargs
+    ):
+        super().__init__(dataset, pin_memory=False, in_order=in_order, **loader_kwargs)
         if dataset.slot_pool is None:
             raise ValueError("SlotDataLoader needs a dataset with a slot_pool")
         self.pool = dataset.slot_pool
@@ -96,20 +167,27 @@ class SlotDataLoader(DataLoader):
 
     def __iter__(self) -> Iterator[BatchType]:  # type: ignore[override]
         self._release_in_flight()
-        for batch in super().__iter__():
-            item = batch.pop(SLOT_KEY, None)
-            if item is None:  # e.g. an empty placeholder batch, nothing to release
-                yield batch
-                continue
-            slot, written = item
-            buffers = self.pool.buffers(slot)
-            try:
-                yield {**batch, **{k: buffers[k].unsqueeze(0) for k in written}}
-            finally:
-                # The consumer asks for the next batch (or drops the iterator) only
-                # after queueing this batch's copy to the device, so an event
-                # recorded now completes once the slot is no longer read.
-                self._copied.put((_record_event(), slot))
+        self.pool.reset_order()
+        try:
+            for batch in super().__iter__():
+                item = batch.pop(SLOT_KEY, None)
+                if item is None:  # e.g. an empty placeholder batch, nothing to release
+                    yield batch
+                    continue
+                slot, written = item
+                buffers = self.pool.buffers(slot)
+                try:
+                    yield {**batch, **{k: buffers[k].unsqueeze(0) for k in written}}
+                finally:
+                    # The consumer asks for the next batch (or drops the iterator) only
+                    # after queueing this batch's copy to the device, so an event
+                    # recorded now completes once the slot is no longer read.
+                    self._copied.put((_record_event(), slot))
+        finally:
+            # ``islice``/``--max-steps``/Ctrl-C may stop an epoch without asking
+            # for the next batch. Drain prefetched batches here so their slots
+            # return before DataLoader shuts down its blocked workers.
+            self._release_in_flight()
 
     def _release_in_flight(self) -> None:
         """Release the slots of the batches the previous epoch left in flight.

@@ -1,6 +1,8 @@
 """Unit tests for the DataLoader that packs into pinned shared-memory slots."""
 
 import gc
+import threading
+import time
 import weakref
 from collections.abc import Callable
 from itertools import islice
@@ -16,7 +18,11 @@ from speculators.train import data
 from speculators.train.data import ArrowDataset, SpeculatorsDataset
 from speculators.train.dataloader import identity_fn, new_slot_pool
 from speculators.train.hidden_states_source import OfflineHiddenStatesSource
-from speculators.train.slot_loader import SlotDataLoader, SlotPool
+from speculators.train.slot_loader import (
+    PositionedBatchSampler,
+    SlotDataLoader,
+    SlotPool,
+)
 
 SOME_SHAPE = (8, 4)
 
@@ -47,6 +53,19 @@ def test_next_epoch_reads_only_batches_in_flight(tmp_path: Path):
     num_requested = loader._iterator._send_idx  # type: ignore[union-attr]
     loader._release_in_flight()
     assert loader._iterator._send_idx == num_requested  # type: ignore[union-attr]
+
+
+def test_iterator_close_drains_in_flight_without_waiting_for_next_epoch(
+    tmp_path: Path,
+):
+    """Closing an iterator releases prefetched slots before worker shutdown."""
+    loader = _slot_loader(tmp_path, num_records=64)
+    it = iter(loader)
+    next(it)
+    it.close()  # type: ignore[attr-defined]
+    assert loader._iterator._tasks_outstanding == 0  # type: ignore[union-attr]
+    # A fresh epoch must not deadlock on slots left behind by the closed one.
+    assert len(list(islice(loader, 2))) == 2
 
 
 def test_dropped_loader_is_freed(tmp_path: Path):
@@ -140,3 +159,100 @@ class _Cache:
             "hidden_states": torch.ones(3, 2, SOME_SHAPE[1], dtype=torch.bfloat16),
             "token_ids": torch.tensor([1, 2, 3]),
         }
+
+
+# --- ordered acquisition (#1544) ---
+
+
+class _ListBatchSampler:
+    def __init__(self, batches):
+        self._batches = batches
+
+    def __iter__(self):
+        return iter(self._batches)
+
+    def __len__(self):
+        return len(self._batches)
+
+
+def test_positioned_sampler_tags_each_batch():
+    batches = list(PositionedBatchSampler(_ListBatchSampler([[0], [1], [2]])))
+    assert [batch.position for batch in batches] == [0, 1, 2]
+    assert all(isinstance(batch, list) for batch in batches)
+
+
+def test_ordered_acquire_grants_slots_in_position_order():
+    pool = SlotPool(num_slots=2, shapes={"my-tensor": SOME_SHAPE}, dtype=torch.bfloat16)
+    order: list[int] = []
+    guard = threading.Lock()
+
+    def take(position: int) -> None:
+        slot = pool.acquire(position)
+        with guard:
+            order.append(position)
+        time.sleep(0.02)
+        pool.release(slot)
+
+    # Start the later positions first: they must wait for 0 and 1.
+    threads = [
+        threading.Thread(target=take, args=(position,)) for position in (2, 1, 0)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+        assert not thread.is_alive(), "ordered acquire deadlocked"
+
+    assert order == [0, 1, 2]
+
+
+def test_ordered_acquire_empty_batch_advances():
+    pool = SlotPool(num_slots=1, shapes={"my-tensor": SOME_SHAPE}, dtype=torch.bfloat16)
+    assert pool.acquire(0, needed=False) is None
+
+    result: list[int | None] = []
+    thread = threading.Thread(target=lambda: result.append(pool.acquire(1)))
+    thread.start()
+    thread.join(timeout=5)
+    assert not thread.is_alive(), "an empty batch did not advance the slot order"
+    assert result == [0]
+    pool.release(result[0])
+
+
+def test_reset_order_starts_next_epoch():
+    pool = SlotPool(num_slots=1, shapes={"my-tensor": SOME_SHAPE}, dtype=torch.bfloat16)
+    slot = pool.acquire(0)
+    pool.release(slot)
+
+    pool.reset_order()
+
+    next_slot = pool.acquire(0)
+    assert next_slot == slot
+    pool.release(next_slot)
+
+
+def test_in_order_loader_yields_all_batches(tmp_path: Path):
+    """With ordered slots, ``in_order=True`` must not deadlock on a slow batch."""
+    pool = new_slot_pool(
+        num_slots=2,
+        num_workers=1,
+        max_len=SOME_SHAPE[0],
+        hidden_size=SOME_SHAPE[1],
+        num_target_layers=1,
+        dtype=torch.bfloat16,
+    )
+    assert pool is not None
+    dataset = _speculators_dataset(tmp_path, num_records=6, slot_pool=pool)
+    sampler = PositionedBatchSampler(_ListBatchSampler([[i] for i in range(6)]))
+    loader = SlotDataLoader(
+        dataset,
+        batch_sampler=sampler,
+        collate_fn=identity_fn,
+        num_workers=1,
+        prefetch_factor=2,
+        persistent_workers=True,
+        in_order=True,
+        timeout=60,
+    )
+
+    assert len(list(loader)) == 6
